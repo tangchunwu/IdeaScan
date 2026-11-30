@@ -34,6 +34,18 @@ function readBrokerReply(data: unknown, requestId: string): BrokerReply | null {
   };
 }
 
+/** Undefined when the browser blocks storage, so Supabase keeps the session in memory. */
+function safeLocalStorage(): Storage | undefined {
+  try {
+    const storage = localStorage;
+    // Storage at quota still holds a session to restore, so probe with a read.
+    storage.getItem('__lovable_storage_probe__');
+    return storage;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * On a Lovable preview surface, broker the auth session to the editor over
  * postMessage so the project's preview surfaces share one login; else localStorage.
@@ -55,7 +67,7 @@ export function brokeredPreviewStorage(): PreviewAuthStorage | undefined {
   // detached frame has no parent and not every browser implements ancestorOrigins.
   const parentWindow = window.parent as Window | null;
   const framed = parentWindow !== null && parentWindow !== window;
-  if (!projectId || !framed) return localStorage;
+  if (!projectId || !framed) return safeLocalStorage();
 
   // Post only to the real editor ancestor, validated as a Lovable origin, so the
   // session token can never reach an untrusted embedder.
@@ -115,7 +127,9 @@ export function brokeredPreviewStorage(): PreviewAuthStorage | undefined {
       // the broker later goes silent. A null value means never-synced -> keep local.
       if (res?.ok && res.value !== null) {
         if (res.value === '') {
-          if (local !== undefined && readLocal(key) === local) localStorage.removeItem(key);
+          if (local !== undefined && readLocal(key) === local) {
+            try { localStorage.removeItem(key); } catch { /* blocked storage: the editor already revoked the session */ }
+          }
           return null;
         }
         // Seed this origin so a new tab, whose editor holds no session, stays signed in.
@@ -124,20 +138,22 @@ export function brokeredPreviewStorage(): PreviewAuthStorage | undefined {
         }
         return res.value;
       }
-      return localStorage.getItem(key);
+      return readLocal(key) ?? null;
     },
     setItem: (key, value) => {
-      localStorage.setItem(key, value);
+      try { localStorage.setItem(key, value); } catch { /* blocked storage: the editor still gets the session */ }
       return request('lovable-preview-auth:set', key, value).then((res) => {
-        if (res?.ok && res.value !== null && localStorage.getItem(key) === value) {
-          if (res.value === '') localStorage.removeItem(key);
-          else localStorage.setItem(key, res.value);
+        if (res?.ok && res.value !== null && readLocal(key) === value) {
+          try {
+            if (res.value === '') localStorage.removeItem(key);
+            else localStorage.setItem(key, res.value);
+          } catch { /* storage full: the editor still holds the session */ }
         }
       });
     },
     removeItem: (key) => {
       const local = readLocal(key);
-      localStorage.removeItem(key);
+      try { localStorage.removeItem(key); } catch { /* blocked storage: the editor still revokes the session */ }
       return request('lovable-preview-auth:remove', key, local ?? undefined).then(() => {});
     },
   };
